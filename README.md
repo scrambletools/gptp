@@ -144,7 +144,9 @@ asks:
   0's record; `gptp::time::Reader::open_domain(INTERFACE, 1)` reads it.
 - Its record holds no line once the Syncs stop: three Sync intervals
   without one, some 23 ms, and it says none, so a listener's own
-  holdover, as an actuator's 50 ms, starts then.
+  holdover, as an actuator's 50 ms, starts then. A Sync that came with
+  no time stamp counts as none here, where domain 0 lets 24 in a row
+  keep the grandmaster.
 
 ### Either way
 

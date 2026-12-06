@@ -58,6 +58,9 @@ struct Wire {
     /// Whether the leader's domain 1 Syncs and Follow_Ups are lost on
     /// the way, its Announces and the link's Pdelay still carried.
     syncs_lost: bool,
+    /// Whether the leader's domain 1 Syncs reach the follower with no
+    /// time stamp, as from a card that stopped stamping.
+    stamps_lost: bool,
 }
 
 impl Wire {
@@ -88,6 +91,7 @@ impl Wire {
             now: Duration::ZERO,
             heard: Vec::new(),
             syncs_lost: false,
+            stamps_lost: false,
         };
         for system in [&mut wire.leader, &mut wire.follower] {
             for relay in &mut system.relays {
@@ -176,9 +180,17 @@ impl Wire {
                             log_interval: message.header.log_interval,
                             flags: message.header.flags.0,
                         });
+                        let unstamped = self.stamps_lost
+                            && from_leader
+                            && message.header.domain == 1
+                            && message.message_type() == MessageType::Sync;
                         let arrived = receiver.stamp(left + WIRE);
                         for relay in &mut receiver.relays {
-                            relay.handle_frame(self.now, 1, &transmit.frame, arrived);
+                            if unstamped {
+                                relay.handle_unstamped_sync(self.now, 1, &transmit.frame);
+                            } else {
+                                relay.handle_frame(self.now, 1, &transmit.frame, arrived);
+                            }
                         }
                     }
                 }
@@ -254,6 +266,29 @@ fn a_working_clock_ends_its_line_three_syncs_after_they_stop() {
     assert!(events.any(|event| event == Event::SyncTimeout { port: 1 }));
     // The next Sync draws the line again.
     wire.syncs_lost = false;
+    let resumed = wire.now;
+    wire.run(resumed + sync_interval * 2);
+    assert!(wire.follower.relays[1].time_line().is_some());
+    let error = wire.error().expect("following");
+    assert!(error.abs() < 50, "{error} ns off");
+}
+
+#[test]
+fn a_working_clock_ends_its_line_three_syncs_after_their_stamps_stop() {
+    let mut wire = Wire::new(true, (Role::TimeTransmitter, Role::TimeReceiver));
+    wire.run(Duration::from_millis(500));
+    let sync_interval = interval(wire.follower.relays[1].config.log_sync_interval);
+    wire.stamps_lost = true;
+    let stopped = wire.now;
+    // Domain 0 would hold off the timeout for 24 Syncs with no time stamp;
+    // with each port's role configured none holds it off.
+    wire.run(stopped + sync_interval * 4);
+    let follower = &mut wire.follower.relays[1];
+    assert!(follower.time_line().is_none());
+    assert!(follower.as_capable(1));
+    let mut events = core::iter::from_fn(|| follower.poll_event());
+    assert!(events.any(|event| event == Event::SyncTimeout { port: 1 }));
+    wire.stamps_lost = false;
     let resumed = wire.now;
     wire.run(resumed + sync_interval * 2);
     assert!(wire.follower.relays[1].time_line().is_some());

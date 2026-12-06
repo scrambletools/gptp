@@ -10,6 +10,11 @@
 - gptp: a Sync receipt timeout ends the line followed
   (`Relay::time_line`, `Relay::last_sync`), also where
   externalPortConfigurationEnabled keeps the port receiving.
+- gptp: where externalPortConfigurationEnabled sets each port's role, a
+  Sync with no time stamp no longer starts the Sync receipt timeout
+  afresh (`Relay::handle_unstamped_sync`): no timeout changes a role
+  there, so the 24 Syncs held only kept a line with no time behind it,
+  some 187 ms on a working clock. Domain 0 holds as before.
 - gptp 0.3.0 on crates.io, with the working clock gptpd 0.2.4 runs:
   `relay::Config` and `link::Config` gained fields (`domain`,
   `ptp_timescale`, `external_port_configuration`, `major_sdo_id`), so a

@@ -840,8 +840,10 @@ impl Relay {
     /// as an I210 does under a busy receive, does not make this system
     /// grandmaster while a better one is heard. That holds for up to
     /// [`UNSTAMPED_TIMEOUTS`] timeouts' worth in a row, so a card that
-    /// stops stamping still times out. Its Follow_Up finds no Sync to
-    /// follow. Says whether it counted.
+    /// stops stamping still times out. Not where each port's role is
+    /// configured: no timeout changes a role there, so the hold would
+    /// only keep a line with no time behind it. Its Follow_Up finds no
+    /// Sync to follow. Says whether it counted.
     pub fn handle_unstamped_sync(&mut self, now: Duration, number: u16, frame: &[u8]) -> bool {
         let Ok(message) = Message::decode(frame) else {
             return false;
@@ -862,6 +864,9 @@ impl Relay {
             return false;
         }
         self.upstream = None;
+        if self.config.external_port_configuration {
+            return false;
+        }
         self.unstamped_syncs = self.unstamped_syncs.saturating_add(1);
         let held = UNSTAMPED_TIMEOUTS * u32::from(self.config.sync_receipt_timeout);
         if self.unstamped_syncs > held {
