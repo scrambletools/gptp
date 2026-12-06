@@ -142,6 +142,9 @@ asks:
   see nothing new. An 802.11 port carries none.
 - An end station writes it to `/run/gptpd/INTERFACE.d1.time`, as domain
   0's record; `gptp::time::Reader::open_domain(INTERFACE, 1)` reads it.
+- Its record holds no line once the Syncs stop: three Sync intervals
+  without one, some 23 ms, and it says none, so a listener's own
+  holdover, as an actuator's 50 ms, starts then.
 
 ### Either way
 

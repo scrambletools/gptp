@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- gptpd: a working clock's record says none once three Sync intervals
+  pass without a Sync, some 23 ms, rather than holding the last line.
+  With each port's role configured the Sync receipt timeout never ended
+  the line, so it held for as long as the link stayed up, and then 5 s
+  more. Domain 0's record holds as before.
+- gptp: a Sync receipt timeout ends the line followed
+  (`Relay::time_line`, `Relay::last_sync`), also where
+  externalPortConfigurationEnabled keeps the port receiving.
 - gptp 0.3.0 on crates.io, with the working clock gptpd 0.2.4 runs:
   `relay::Config` and `link::Config` gained fields (`domain`,
   `ptp_timescale`, `external_port_configuration`, `major_sdo_id`), so a

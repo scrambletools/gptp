@@ -88,6 +88,8 @@ pub struct Station {
     /// Since when, CLOCK_MONOTONIC in nanoseconds, no grandmaster is
     /// heard.
     lost_at: Option<i64>,
+    /// How long, in nanoseconds, the last line holds once none is heard.
+    holdover: i64,
     residual: Option<i64>,
     /// How far the last reading of CLOCK_MONOTONIC stood from the line,
     /// when that was too far.
@@ -128,12 +130,22 @@ impl Station {
     /// The station for `interface`, its generation going on from what an
     /// earlier gptpd last wrote.
     pub fn open(interface: &str, clock: &HardwareClock) -> Result<Self, String> {
-        Self::open_domain(interface, 0, clock)
+        Self::open_held(interface, 0, HOLDOVER_NANOS, clock)
     }
 
-    /// The station's mapping of `domain`, as [`Station::open`] has domain
-    /// 0's.
+    /// The station's mapping of a working clock on `domain`, as
+    /// [`Station::open`] has domain 0's, its line held for
+    /// [`WORKING_HOLDOVER_NANOS`] once its Syncs stop.
     pub fn open_domain(interface: &str, domain: u8, clock: &HardwareClock) -> Result<Self, String> {
+        Self::open_held(interface, domain, WORKING_HOLDOVER_NANOS, clock)
+    }
+
+    fn open_held(
+        interface: &str,
+        domain: u8,
+        holdover: i64,
+        clock: &HardwareClock,
+    ) -> Result<Self, String> {
         let path = gptp::time::domain_path(interface, domain).map_err(|error| error.to_string())?;
         let fail = |error: io::Error| format!("{}: {error}", path.display());
         if let Some(folder) = path.parent() {
@@ -173,6 +185,7 @@ impl Station {
             written: None,
             last_timed: None,
             lost_at: None,
+            holdover,
             residual: None,
             kink: None,
             doubted: None,
@@ -381,15 +394,15 @@ impl Station {
         }
         self.doubted = None;
         let lost_at = *self.lost_at.get_or_insert(now);
-        held(self.last_timed, lost_at, now, mapping)
+        held(self.last_timed, lost_at, now, mapping, self.holdover)
     }
 
     /// While this system stands in as grandmaster for one whose Syncs
-    /// stopped, the last line followed, kept fresh, for
-    /// [`HOLDOVER_NANOS`], as while none is heard: a switch that stops
-    /// sending Sync for a moment hands back within a second or two, and
-    /// its first Sync then is weighed against the line, so one stamped
-    /// late is held back rather than starting a generation.
+    /// stopped, the last line followed, kept fresh, for the holdover, as
+    /// while none is heard: a switch that stops sending Sync for a moment
+    /// hands back within a second or two, and its first Sync then is
+    /// weighed against the line, so one stamped late is held back rather
+    /// than starting a generation.
     fn standing_in(&mut self, view: View, now: i64) -> Option<Mapping> {
         if !view.ours {
             return None;
@@ -398,7 +411,7 @@ impl Station {
             .last_timed
             .filter(|last| last.state == State::Following && last.generation == self.generation)?;
         let lost_at = *self.lost_at.get_or_insert(now);
-        if now - lost_at >= HOLDOVER_NANOS {
+        if now - lost_at >= self.holdover {
             return None;
         }
         self.doubted = None;
@@ -638,6 +651,11 @@ pub fn moved(comparison: &Comparison, at: i128, offset: i128) -> Option<i128> {
 /// grandmaster's Announce comes, and listeners would unlock meanwhile.
 const HOLDOVER_NANOS: i64 = 5_000_000_000;
 
+/// How long a working clock's line holds once its Syncs stop: not at all.
+/// Its listeners keep their own holdover, as an actuator's 50 ms, and a
+/// line held here would keep the loss from them for as long.
+const WORKING_HOLDOVER_NANOS: i64 = 0;
+
 /// How far, in nanoseconds, a Sync's time may stand from the last line
 /// written before it is held back as a bad one: half the 10 us in which
 /// applications see a step.
@@ -713,16 +731,14 @@ fn slewed(mapping: Mapping, written: &Mapping) -> Mapping {
 }
 
 /// The mapping while no grandmaster is heard, since `lost_at`: the `last`
-/// one with a time, kept fresh, for [`HOLDOVER_NANOS`]; then `none`.
-fn held(last: Option<Mapping>, lost_at: i64, now: i64, none: Mapping) -> Mapping {
+/// one with a time, kept fresh, for `holdover` nanoseconds; then `none`.
+fn held(last: Option<Mapping>, lost_at: i64, now: i64, none: Mapping, holdover: i64) -> Mapping {
     match last {
-        Some(last) if now - lost_at < HOLDOVER_NANOS && last.generation == none.generation => {
-            Mapping {
-                updated: now,
-                residual: None,
-                ..last
-            }
-        }
+        Some(last) if now - lost_at < holdover && last.generation == none.generation => Mapping {
+            updated: now,
+            residual: None,
+            ..last
+        },
         _ => none,
     }
 }
@@ -796,6 +812,7 @@ mod tests {
             written: None,
             last_timed: None,
             lost_at: None,
+            holdover: HOLDOVER_NANOS,
             residual: None,
             kink: None,
             doubted: None,
@@ -1255,19 +1272,47 @@ mod tests {
             ..last
         };
         let lost = 10_000_000_000;
-        let holding = held(Some(last), lost, lost + 1_000_000_000, none);
+        let holding = held(Some(last), lost, lost + 1_000_000_000, none, HOLDOVER_NANOS);
         assert_eq!(holding.state, State::Following);
         assert_eq!(holding.grandmaster, last.grandmaster);
         assert_eq!(holding.at_local, last.at_local);
         assert_eq!(holding.updated, lost + 1_000_000_000);
-        assert_eq!(held(Some(last), lost, lost + 6_000_000_000, none), none);
-        assert_eq!(held(None, lost, lost + 1, none), none);
+        assert_eq!(
+            held(Some(last), lost, lost + 6_000_000_000, none, HOLDOVER_NANOS),
+            none
+        );
+        assert_eq!(held(None, lost, lost + 1, none, HOLDOVER_NANOS), none);
         // Not across a generation: a jump or a resume ends the holdover.
         let later = Mapping {
             generation: 5,
             ..none
         };
-        assert_eq!(held(Some(last), lost, lost + 1, later), later);
+        assert_eq!(
+            held(Some(last), lost, lost + 1, later, HOLDOVER_NANOS),
+            later
+        );
+    }
+
+    #[test]
+    fn a_working_clocks_line_ends_with_its_syncs() {
+        let unheard = View {
+            grandmaster: None,
+            ours: false,
+            line: None,
+            asymmetry_included: false,
+        };
+        let mut working = station();
+        working.holdover = WORKING_HOLDOVER_NANOS;
+        published(&mut working, sync(0, 0), 1);
+        published(&mut working, sync(1, 0), 2);
+        let lost = published(&mut working, unheard, 3);
+        assert_eq!(lost.state, State::None);
+        assert_eq!(lost.updated, 3);
+        // Domain 0's line holds through the same.
+        let mut domain_0 = station();
+        published(&mut domain_0, sync(0, 0), 1);
+        published(&mut domain_0, sync(1, 0), 2);
+        assert_eq!(published(&mut domain_0, unheard, 3).state, State::Following);
     }
 
     #[test]

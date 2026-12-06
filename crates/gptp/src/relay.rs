@@ -1237,6 +1237,13 @@ impl Relay {
             // would.
             self.sync_expires = None;
             if let Some(index) = self.receiver.and_then(|receiver| self.index(receiver)) {
+                // A configured role keeps the port receiving, so the line
+                // followed ends here with its Syncs. The BTCA's takeover
+                // carries on from it, and selecting ends it there.
+                if self.config.external_port_configuration {
+                    self.upstream = None;
+                    self.synced = None;
+                }
                 self.ports[index].information = None;
                 self.events.push_back(Event::SyncTimeout {
                     port: self.ports[index].number,

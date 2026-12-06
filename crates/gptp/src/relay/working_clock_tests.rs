@@ -55,6 +55,9 @@ struct Wire {
     follower: System,
     now: Duration,
     heard: Vec<Heard>,
+    /// Whether the leader's domain 1 Syncs and Follow_Ups are lost on
+    /// the way, its Announces and the link's Pdelay still carried.
+    syncs_lost: bool,
 }
 
 impl Wire {
@@ -84,6 +87,7 @@ impl Wire {
             },
             now: Duration::ZERO,
             heard: Vec::new(),
+            syncs_lost: false,
         };
         for system in [&mut wire.leader, &mut wire.follower] {
             for relay in &mut system.relays {
@@ -154,6 +158,16 @@ impl Wire {
                             );
                         }
                         let message = Message::decode(&transmit.frame).expect("decodes");
+                        let lost = self.syncs_lost
+                            && from_leader
+                            && message.header.domain == 1
+                            && matches!(
+                                message.message_type(),
+                                MessageType::Sync | MessageType::FollowUp
+                            );
+                        if lost {
+                            continue;
+                        }
                         self.heard.push(Heard {
                             from_leader,
                             domain: message.header.domain,
@@ -217,6 +231,34 @@ fn a_working_clock_locks_within_50_ms_of_the_link_coming_up() {
             .map(|grandmaster| grandmaster.clock),
         Some(leader_identity())
     );
+}
+
+#[test]
+fn a_working_clock_ends_its_line_three_syncs_after_they_stop() {
+    let mut wire = Wire::new(true, (Role::TimeTransmitter, Role::TimeReceiver));
+    wire.run(Duration::from_millis(500));
+    let sync_interval = interval(wire.follower.relays[1].config.log_sync_interval);
+    assert!(wire.follower.relays[1].time_line().is_some());
+    wire.syncs_lost = true;
+    let stopped = wire.now;
+    // Announces and the link carry on: only the Syncs end the line.
+    wire.run(stopped + sync_interval * 2);
+    assert!(wire.follower.relays[1].time_line().is_some());
+    wire.run(stopped + sync_interval * 4);
+    let follower = &mut wire.follower.relays[1];
+    assert!(follower.time_line().is_none());
+    assert!(follower.last_sync().is_none());
+    assert!(follower.as_capable(1));
+    assert!(!follower.is_grandmaster());
+    let mut events = core::iter::from_fn(|| follower.poll_event());
+    assert!(events.any(|event| event == Event::SyncTimeout { port: 1 }));
+    // The next Sync draws the line again.
+    wire.syncs_lost = false;
+    let resumed = wire.now;
+    wire.run(resumed + sync_interval * 2);
+    assert!(wire.follower.relays[1].time_line().is_some());
+    let error = wire.error().expect("following");
+    assert!(error.abs() < 50, "{error} ns off");
 }
 
 #[test]
