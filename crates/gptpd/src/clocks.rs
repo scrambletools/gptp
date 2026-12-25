@@ -568,6 +568,22 @@ impl Clocks {
         }
     }
 
+    /// Port `index`'s own clock.
+    pub fn port_clock(&self, index: usize) -> Option<&HardwareClock> {
+        match &self.ports.get(index)?.translation {
+            Translation::Same => Some(&self.local),
+            Translation::Compared { clock, .. } => Some(clock),
+        }
+    }
+
+    /// `line` moved from the LocalClock to port `index`'s, once compared enough.
+    pub fn port_line(&self, index: usize, line: (i128, i128, f64)) -> Option<(i128, i128, f64)> {
+        match &self.ports.get(index)?.translation {
+            Translation::Same => Some(line),
+            Translation::Compared { comparison, .. } => line_on(comparison, line),
+        }
+    }
+
     /// How much faster port `index`'s clock runs than the LocalClock, as
     /// a fraction, where it is not the LocalClock and has been compared
     /// enough to tell.
@@ -579,6 +595,20 @@ impl Clocks {
             }
         }
     }
+}
+
+/// A line on the LocalClock moved to the clock `comparison` follows.
+fn line_on(
+    comparison: &Comparison,
+    (local, time, rate): (i128, i128, f64),
+) -> Option<(i128, i128, f64)> {
+    let faster = comparison.rate()?;
+    // The offset is known by the time sought, so approach it in passes.
+    let mut port = comparison.last_at()?;
+    for _ in 0..4 {
+        port = local + comparison.offset_at(port);
+    }
+    Some((port, time, rate * (1.0 - faster)))
 }
 
 /// The port clock's rate over the LocalClock's. The comparison follows
@@ -616,6 +646,24 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_goes_from_the_local_clock_to_a_ports() {
+        let port_at = |local: i128| 7_000_000_000 + local + local * 9 / 1_000_000;
+        let mut comparison = Comparison::default();
+        assert_eq!(line_on(&comparison, (0, 0, 1.0)), None);
+        for step in 0..20i128 {
+            let local = 1_000_000_000 + step * 100_000_000;
+            comparison.update(port_at(local), port_at(local) - local);
+        }
+        let local = 2_950_000_000;
+        let (port, time, rate) = line_on(&comparison, (local, 500, 1.0 - 4e-6)).expect("compared");
+        assert!((port - port_at(local)).abs() <= 1, "{port}");
+        assert_eq!(time, 500);
+        let later = local + 1_000_000_000;
+        let through_port = 500.0 + (port_at(later) - port) as f64 * rate;
+        assert!((through_port - (500.0 + 1e9 * (1.0 - 4e-6))).abs() < 1.5);
+    }
 
     #[test]
     fn a_coarse_clock_leaves_out_a_stray_reading_and_takes_the_next() {

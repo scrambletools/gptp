@@ -131,8 +131,8 @@ usage: gptpd [options] INTERFACE...
                       a port or not (the first port)
   --config PATH       an end station's settings
                       (/etc/gptpd/INTERFACE.conf); a port given a
-                      working-clock role there also runs domain 1, an
-                      end station's time in /run/gptpd/INTERFACE.d1.time
+                      working-clock role there also runs domain 1,
+                      its time in /run/gptpd/INTERFACE.d1.time
   --status PATH       where to write how gPTP stands (/run/gptpd/status,
                       or /run/gptpd/INTERFACE.status for an end station)
   --check INTERFACE   exit 0 if no other PTP daemon runs on INTERFACE, or
@@ -642,11 +642,22 @@ struct EndStation {
     lite: Lite,
 }
 
-/// The working clock, domain 1, on the ports given a role in it: its
-/// relay and, on an end station, its mapping's writer.
+/// The working clock, domain 1: its relay, and a record per station or wired bridge port.
 struct WorkingClock {
     relay: Relay,
     station: Option<Station>,
+    records: Vec<PortRecord>,
+}
+
+/// The grandmaster's time at a reading of a clock, and its rate over it.
+type Line = (i128, i128, f64);
+
+/// The working clock's time on one bridge port's own clock.
+struct PortRecord {
+    index: usize,
+    station: Station,
+    /// The last line on the LocalClock and on the port's, so one Sync gives one line.
+    line: Option<(Line, Line)>,
 }
 
 /// Counts since the daemon started, for the status.
@@ -1658,6 +1669,51 @@ impl Daemon {
         let _ = station.take_steadying();
     }
 
+    fn compare_records(&mut self) {
+        let Some(working) = &mut self.working_clock else {
+            return;
+        };
+        for record in &mut working.records {
+            let Some(clock) = self.clocks.port_clock(record.index) else {
+                continue;
+            };
+            match record.station.compare(clock, None) {
+                Ok(Found::Steady) => {}
+                Ok(Found::Jumped(_) | Found::Resumed) => record.line = None,
+                Err(error) => eprintln!(
+                    "{}'s clock, for the working clock: {error}",
+                    self.ports[record.index].name
+                ),
+            }
+        }
+    }
+
+    fn publish_records(&mut self) {
+        let monotonic = raw_ether::clock::monotonic_now().as_nanos() as i64;
+        let Some(view) = self.working_view() else {
+            return;
+        };
+        let Some(working) = &mut self.working_clock else {
+            return;
+        };
+        for record in &mut working.records {
+            record.line = match (view.line, record.line) {
+                (Some(line), Some((taken, on_port))) if line == taken => Some((taken, on_port)),
+                (Some(line), _) => self
+                    .clocks
+                    .port_line(record.index, line)
+                    .map(|on_port| (line, on_port)),
+                (None, _) => None,
+            };
+            let line = record.line.map(|(_, on_port)| on_port);
+            let mapping = record.station.mapping(View { line, ..view }, monotonic);
+            if let Err(error) = record.station.write(mapping, mapping) {
+                eprintln!("cannot write {}: {error}", record.station.path().display());
+            }
+            let _ = record.station.take_steadying();
+        }
+    }
+
     /// When the profile running last heard a Sync, to publish at each.
     fn last_sync(&self) -> Option<i128> {
         match &self.end_station {
@@ -1871,6 +1927,19 @@ fn working_clock(
         )?),
         None => None,
     };
+    let mut records = Vec::new();
+    if options.station().is_none() {
+        for (index, port) in ports.iter().enumerate() {
+            let Some(clock) = clocks.port_clock(index).filter(|_| !port.wireless) else {
+                continue;
+            };
+            records.push(PortRecord {
+                index,
+                station: Station::open_domain(&port.name, config::WORKING_CLOCK_DOMAIN, clock)?,
+                line: None,
+            });
+        }
+    }
     eprintln!(
         "a working clock on domain {}, ARB time, a Sync every 2^{sync_interval} s: {}{}",
         config::WORKING_CLOCK_DOMAIN,
@@ -1878,9 +1947,16 @@ fn working_clock(
         station
             .as_ref()
             .map(|station| format!("; its time in {}", station.path().display()))
+            .or_else(|| records.first().map(|_| {
+                "; its time on each wired port's clock in /run/gptpd/INTERFACE.d1.time".to_owned()
+            }))
             .unwrap_or_default()
     );
-    Ok(Some(WorkingClock { relay, station }))
+    Ok(Some(WorkingClock {
+        relay,
+        station,
+        records,
+    }))
 }
 
 fn run(options: Options) -> Result<(), String> {
@@ -2143,6 +2219,7 @@ fn run(options: Options) -> Result<(), String> {
         if now >= next_compare {
             daemon.clocks.compare();
             daemon.compare_station();
+            daemon.compare_records();
             next_compare = now + COMPARE_EVERY;
             publish = true;
         }
@@ -2180,6 +2257,7 @@ fn run(options: Options) -> Result<(), String> {
         if publish || working_synced != working_last_sync {
             working_last_sync = working_synced;
             daemon.publish_working_clock();
+            daemon.publish_records();
         }
         let now = daemon.now();
         if daemon.changed || now >= next_status {

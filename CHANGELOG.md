@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- gptpd: a bridge running a working clock writes its time on each wired
+  port's own hardware clock to `/run/gptpd/INTERFACE.d1.time`, for
+  transmission gates, which run by that clock.
 - raw-ether 0.2.4: on macOS, `broker` takes capture devices, set up, from a
   helper outside the App Sandbox, for apps in it. `Device` and `Capture`
   open them for a socket, a stream or sending.

@@ -142,6 +142,9 @@ asks:
   see nothing new. An 802.11 port carries none.
 - An end station writes it to `/run/gptpd/INTERFACE.d1.time`, as domain
   0's record; `gptp::time::Reader::open_domain(INTERFACE, 1)` reads it.
+- A bridge writes that file for each wired port, with or without a role,
+  on the port's own hardware clock: transmission gates (802.1Q-2022
+  8.6.8.4) run by that clock, and nothing steers it.
 - Its record holds no line once the Syncs stop: three Sync intervals
   without one, some 23 ms, and it says none, so a listener's own
   holdover, as an actuator's 50 ms, starts then. A Sync that came with
