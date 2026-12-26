@@ -68,7 +68,8 @@ impl StampedSocket {
     /// hardware clock, waiting up to `timeout` for the interface to say.
     /// `None` when it did not say in time. Where the kernel numbers the
     /// times sent (`SOF_TIMESTAMPING_OPT_ID`), one come too late for an
-    /// earlier frame is dropped, never taken for this one.
+    /// earlier frame is dropped, never taken for this one. An error when the
+    /// interface went down meanwhile.
     pub fn transmit_time(&self, timeout: Duration) -> io::Result<Option<Duration>> {
         self.inner.transmit_time(timeout)
     }
@@ -87,7 +88,8 @@ impl StampedSocket {
 /// Waits up to `timeout` (forever when `None`) for a frame on any of
 /// `sockets`: the positions of those with one to receive, none when the
 /// time ran out. Times that came too late for
-/// [`StampedSocket::transmit_time`] are dropped meanwhile.
+/// [`StampedSocket::transmit_time`] are dropped meanwhile, and so is the
+/// error of an interface that went down.
 pub fn wait_any(sockets: &[&StampedSocket], timeout: Option<Duration>) -> io::Result<Vec<usize>> {
     let inner: Vec<&platform::StampedSocket> = sockets.iter().map(|socket| &socket.inner).collect();
     platform::wait_any(&inner, timeout)
@@ -407,11 +409,13 @@ mod platform {
                 .filter(|(_, poll)| poll.revents & (libc::POLLIN | libc::POLLERR) != 0)
                 .map(|(position, _)| position)
                 .collect();
-            // A time on the error queue that no one waited for would wake
-            // every poll until taken.
+            // A time on the error queue that no one waited for, or the
+            // error of an interface gone down, would wake every poll until
+            // taken.
             for (socket, poll) in sockets.iter().zip(&polls) {
                 if poll.revents & libc::POLLERR != 0 {
                     socket.drop_late_times()?;
+                    socket.take_error()?;
                 }
             }
             if !readable.is_empty()
@@ -621,6 +625,28 @@ mod platform {
             Ok(())
         }
 
+        /// The error the kernel left on the socket, as when its interface
+        /// went down, which is thereby cleared.
+        fn take_error(&self) -> io::Result<Option<io::Error>> {
+            let mut value: libc::c_int = 0;
+            let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` is a c_int and `length` its size, both living
+            // through the call.
+            let got = unsafe {
+                libc::getsockopt(
+                    self.fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut value).cast(),
+                    &raw mut length,
+                )
+            };
+            if got < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((value != 0).then(|| io::Error::from_raw_os_error(value)))
+        }
+
         pub fn send_stamped(&self, destination: MacAddress, payload: &[u8]) -> io::Result<()> {
             self.drop_late_times()?;
             let mut address = self.address(Some(destination));
@@ -679,6 +705,9 @@ mod platform {
                     }
                     return Ok(message.time);
                 }
+                if let Some(error) = self.take_error()? {
+                    return Err(error);
+                }
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() || !wait(&self.fd, 0, Some(left))? {
                     return Ok(None);
@@ -714,6 +743,49 @@ mod platform {
                     time,
                 }));
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A socket the kernel left an error on. A refused datagram leaves
+        /// one as an interface going down does, and needs no privilege.
+        fn with_an_error() -> StampedSocket {
+            let closed = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
+            let address = closed.local_addr().expect("its address");
+            drop(closed);
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
+            socket.connect(address).expect("connected");
+            socket.send(&[0]).expect("sent");
+            let socket = StampedSocket {
+                fd: socket.into(),
+                index: 0,
+                ethertype: 0,
+                stamped: AtomicU32::new(0),
+                numbered: AtomicBool::new(false),
+            };
+            assert!(wait(&socket.fd, 0, Some(Duration::from_secs(1))).expect("polled"));
+            socket
+        }
+
+        #[test]
+        fn a_sockets_error_wakes_only_one_wait() {
+            let socket = with_an_error();
+            let ready = wait_any(&[&socket], Some(Duration::from_millis(1))).expect("waited");
+            assert!(ready.is_empty());
+            assert!(!wait(&socket.fd, 0, Some(Duration::ZERO)).expect("polled"));
+        }
+
+        #[test]
+        fn a_sockets_error_ends_the_wait_for_a_time() {
+            let socket = with_an_error();
+            assert!(socket.transmit_time(Duration::from_secs(1)).is_err());
+            assert_eq!(
+                socket.transmit_time(Duration::ZERO).expect("no error"),
+                None
+            );
         }
     }
 }
