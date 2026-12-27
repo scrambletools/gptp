@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-28
+
+gptpd 0.2.5's packages.
+
+- gptpd: a port whose interface is set down no longer takes a whole CPU.
+  The kernel leaves an error on the port's socket, which made every wait
+  return at once until something took it. At gptpd's real-time priority
+  that could starve the rest of the system.
+- raw-ether: `stamped::wait_any` takes that error off the socket, and
+  `StampedSocket::transmit_time` returns it.
 - gptpd: a working clock's record says none once three Sync intervals
   pass without a Sync, some 23 ms, rather than holding the last line.
   With each port's role configured the Sync receipt timeout never ended
