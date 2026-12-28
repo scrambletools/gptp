@@ -262,7 +262,7 @@ impl Comparison {
                 let at = at - mean_at;
                 (spread + at * at, covariance + at * (offset - mean_offset))
             });
-        (spread > 0.0).then(|| (mean_at, mean_offset, covariance / spread))
+        (spread > 0.0).then_some((mean_at, mean_offset, covariance / spread))
     }
 
     /// When the clock compared read for the last comparison kept, on it.
