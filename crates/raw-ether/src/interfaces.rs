@@ -621,21 +621,6 @@ mod platform {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn controllers_have_their_interfaces_addresses() {
-            for interface in interfaces().iter().filter(|found| found.physical) {
-                let name = std::ffi::CString::new(interface.name.as_str()).unwrap();
-                if interface.mac.0 != HIDDEN && !interface.wireless {
-                    assert_eq!(controller_mac(&name), Some(interface.mac.0), "{name:?}");
-                }
-            }
-        }
-    }
-
     /// What `SIOCGIFMEDIA` says of the interface named `name`.
     fn media(query: &OwnedFd, name: &str) -> Option<MediaRequest> {
         // SAFETY: MediaRequest is plain data, valid when zeroed.
@@ -656,6 +641,21 @@ mod platform {
         // that lives through the call.
         let result = unsafe { libc::ioctl(query.as_raw_fd(), code, &raw mut request) };
         (result == 0).then_some(request)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn controllers_have_their_interfaces_addresses() {
+            for interface in interfaces().iter().filter(|found| found.physical) {
+                let name = std::ffi::CString::new(interface.name.as_str()).unwrap();
+                if interface.mac.0 != HIDDEN && !interface.wireless {
+                    assert_eq!(controller_mac(&name), Some(interface.mac.0), "{name:?}");
+                }
+            }
+        }
     }
 }
 
