@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+raw-ether 0.2.3 on crates.io, which also has gptpd 0.2.5's
+`stamped::wait_any` and `StampedSocket::transmit_time`.
+
 - raw-ether: with the new `ethernet-channel` feature, sockets on macOS are
   Ethernet channels of the Network framework rather than `/dev/bpf*`, so
   they work in the App Sandbox. `Blocked::Entitlement` says when the app
