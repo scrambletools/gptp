@@ -418,6 +418,10 @@ mod platform {
     const MEDIA_STATUS_VALID: i32 = 0x01;
     const MEDIA_ACTIVE: i32 = 0x02;
 
+    /// What macOS gives in place of an address it keeps from the program,
+    /// as macOS 27 does.
+    const HIDDEN: [u8; 6] = [2, 0, 0, 0, 0, 0];
+
     /// `struct ifmediareq`, for `SIOCGIFMEDIA`, packed to four octets as
     /// macOS declares it.
     #[derive(Clone, Copy)]
@@ -490,6 +494,9 @@ mod platform {
         }
         // SAFETY: the name is a NUL-terminated string in the entry.
         let bsd_name = unsafe { CStr::from_ptr(address.ifa_name) };
+        if mac == HIDDEN {
+            mac = controller_mac(bsd_name).unwrap_or(mac);
+        }
         let name = bsd_name.to_string_lossy().into_owned();
         let speed = (!address.ifa_data.is_null())
             .then(|| {
@@ -526,16 +533,50 @@ mod platform {
     /// computer.
     fn without_port(name: &CStr) -> bool {
         const CONTROLLERS: [&CStr; 2] = [c"AppleThunderboltIPPort", c"AppleUSBDeviceNCMData"];
+        with_controller(name, |controller| {
+            CONTROLLERS.iter().any(|class| {
+                // SAFETY: the controller is valid through this call.
+                unsafe { iokit::IOObjectConformsTo(controller, class.as_ptr()) != 0 }
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    /// The address the controller of the interface named `name` has.
+    fn controller_mac(name: &CStr) -> Option<[u8; 6]> {
+        with_controller(name, |controller| {
+            // Room for as much as the call may write, whatever it is told.
+            let mut value = [0u8; 4096];
+            let mut size = value.len() as u32;
+            // SAFETY: the controller is valid through this call, and the
+            // buffer is as large as an `io_struct_inband_t`.
+            let read = unsafe {
+                iokit::IORegistryEntryGetProperty(
+                    controller,
+                    c"IOMACAddress".as_ptr(),
+                    value.as_mut_ptr(),
+                    &raw mut size,
+                )
+            };
+            (read == 0 && size == 6).then(|| [0, 1, 2, 3, 4, 5].map(|at| value[at]))
+        })
+        .flatten()
+        .filter(|&mac| mac != [0; 6])
+    }
+
+    /// Runs `ask` on the controller of the interface named `name`, when it
+    /// has one.
+    fn with_controller<T>(name: &CStr, ask: impl FnOnce(u32) -> T) -> Option<T> {
         // SAFETY: IOServiceGetMatchingService takes the matching dictionary
         // IOBSDNameMatching made, and each object found is released once.
         unsafe {
             let matching = iokit::IOBSDNameMatching(iokit::MAIN_PORT, 0, name.as_ptr());
             if matching.is_null() {
-                return false;
+                return None;
             }
             let interface = iokit::IOServiceGetMatchingService(iokit::MAIN_PORT, matching);
             if interface == 0 {
-                return false;
+                return None;
             }
             let mut controller = 0;
             let found = iokit::IORegistryEntryGetParentEntry(
@@ -545,13 +586,11 @@ mod platform {
             ) == 0;
             iokit::IOObjectRelease(interface);
             if !found {
-                return false;
+                return None;
             }
-            let without = CONTROLLERS
-                .iter()
-                .any(|class| iokit::IOObjectConformsTo(controller, class.as_ptr()) != 0);
+            let answer = ask(controller);
             iokit::IOObjectRelease(controller);
-            without
+            Some(answer)
         }
     }
 
@@ -571,8 +610,29 @@ mod platform {
                 plane: *const c_char,
                 parent: *mut u32,
             ) -> i32;
+            pub fn IORegistryEntryGetProperty(
+                entry: u32,
+                name: *const c_char,
+                buffer: *mut u8,
+                size: *mut u32,
+            ) -> i32;
             pub fn IOObjectConformsTo(object: u32, class: *const c_char) -> u32;
             pub fn IOObjectRelease(object: u32) -> i32;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn controllers_have_their_interfaces_addresses() {
+            for interface in interfaces().iter().filter(|found| found.physical) {
+                let name = std::ffi::CString::new(interface.name.as_str()).unwrap();
+                if interface.mac.0 != HIDDEN && !interface.wireless {
+                    assert_eq!(controller_mac(&name), Some(interface.mac.0), "{name:?}");
+                }
+            }
         }
     }
 

@@ -6,6 +6,8 @@
   Ethernet channels of the Network framework rather than `/dev/bpf*`, so
   they work in the App Sandbox. `Blocked::Entitlement` says when the app
   is not signed for them.
+- raw-ether: on macOS an interface whose address the system keeps back,
+  as macOS 27 does, has the one its controller gives, where it does.
 
 ## [0.2.5] - 2026-12-28
 

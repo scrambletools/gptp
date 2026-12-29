@@ -22,8 +22,7 @@ use block2::{DynBlock, RcBlock};
 use super::{Blocked, Received};
 use crate::MacAddress;
 
-/// How long the system may take to say which interfaces there are, to
-/// open a channel and to close it.
+/// How long the system may take to open a channel, and to close it.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Frames kept for a program slow to receive them; past that the oldest
 /// go, as from a full capture buffer.
@@ -141,10 +140,19 @@ impl Drop for Queue {
     }
 }
 
+/// How long each kind of path monitor may take to answer.
+const MONITOR: Duration = Duration::from_secs(2);
+
+/// A path monitor for every interface the system would route over.
+fn routed() -> Object {
+    // SAFETY: takes nothing and returns an object to release.
+    unsafe { nw_path_monitor_create() }
+}
+
 /// A path monitor for the interfaces that can have Ethernet channels, also
-/// those with no IP address, from macOS 13; before that, for every one the
-/// system would route over.
-fn monitor() -> Option<Held> {
+/// those with no IP address, from macOS 13; null before that. Without the
+/// entitlement it never answers.
+fn for_channels() -> Object {
     // SAFETY: the name is a string that lives through the call.
     let made_for = unsafe {
         libc::dlsym(
@@ -152,23 +160,34 @@ fn monitor() -> Option<Held> {
             c"nw_path_monitor_create_for_ethernet_channel".as_ptr(),
         )
     };
-    let made = if made_for.is_null() {
-        // SAFETY: takes nothing and returns an object to release.
-        unsafe { nw_path_monitor_create() }
-    } else {
-        // SAFETY: the function found is declared to take nothing and
-        // return an object to release.
-        unsafe {
-            let create: unsafe extern "C" fn() -> Object = std::mem::transmute(made_for);
-            create()
-        }
-    };
-    NonNull::new(made).map(Held)
+    if made_for.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the function found is declared to take nothing and return an
+    // object to release.
+    unsafe {
+        let create: unsafe extern "C" fn() -> Object = std::mem::transmute(made_for);
+        create()
+    }
 }
 
 /// The system's object for the interface named `name`.
 fn find(name: &str) -> io::Result<Held> {
-    let monitor = monitor().ok_or_else(|| io::Error::other("no network path monitor"))?;
+    for create in [routed, for_channels] {
+        if let Some(monitor) = NonNull::new(create()).map(Held)
+            && let Some(found) = look(&monitor, name)?
+        {
+            return Ok(found);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no interface named {name} for an Ethernet channel"),
+    ))
+}
+
+/// The interface named `name`, if `monitor`, not yet started, tells of it.
+fn look(monitor: &Held, name: &str) -> io::Result<Option<Held>> {
     let queue = Queue::new()?;
     let (found, answers) = mpsc::channel();
     let wanted = name.to_owned();
@@ -200,15 +219,10 @@ fn find(name: &str) -> io::Result<Held> {
         nw_path_monitor_set_update_handler(monitor.as_ptr(), &handler);
         nw_path_monitor_start(monitor.as_ptr());
     }
-    let answer = answers.recv_timeout(PATIENCE);
+    let answer = answers.recv_timeout(MONITOR);
     // SAFETY: the monitor is valid, and told once.
     unsafe { nw_path_monitor_cancel(monitor.as_ptr()) };
-    answer.ok().flatten().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no interface named {name} for an Ethernet channel"),
-        )
-    })
+    Ok(answer.ok().flatten())
 }
 
 /// A frame heard: where from, whether sent to a group, and its payload.
