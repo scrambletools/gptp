@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- raw-ether: with the new `ethernet-channel` feature, sockets on macOS are
+  Ethernet channels of the Network framework rather than `/dev/bpf*`, so
+  they work in the App Sandbox. `Blocked::Entitlement` says when the app
+  is not signed for them.
+
 ## [0.2.5] - 2026-12-28
 
 gptpd 0.2.5's packages.

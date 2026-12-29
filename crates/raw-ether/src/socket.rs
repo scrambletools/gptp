@@ -17,6 +17,12 @@ pub struct Received {
 
 /// Sends and receives the payloads of Ethernet frames of one ethertype on
 /// one interface. The kernel adds and removes the Ethernet header.
+///
+/// On macOS it is a capture device, `/dev/bpf*`, or with the
+/// `ethernet-channel` feature an Ethernet channel of the Network
+/// framework, which works in the App Sandbox. A channel keeps the frames
+/// it hears from the rest of the system while it is open, macOS' own AVB
+/// included, and hears nothing that programs on this computer send.
 pub struct Socket {
     inner: platform::Socket,
     mac: MacAddress,
@@ -102,6 +108,9 @@ pub enum Blocked {
     RawCapability,
     /// macOS: the capture devices, `/dev/bpf*`, are not open to the user.
     CaptureDevices,
+    /// macOS, with the `ethernet-channel` feature: the app is not signed
+    /// with the entitlement for Ethernet channels.
+    Entitlement,
     /// Windows: Npcap is not installed.
     Npcap,
     /// Windows: Npcap lets only administrators capture.
@@ -148,6 +157,10 @@ impl std::fmt::Display for Blocked {
             Self::CaptureDevices => formatter.write_str(
                 "raw Ethernet needs access to /dev/bpf*: install a capture helper, such as \
                  Wireshark's ChmodBPF, and log in again",
+            ),
+            Self::Entitlement => formatter.write_str(
+                "raw Ethernet needs the entitlement com.apple.developer.networking.custom-protocol \
+                 in the app's signature",
             ),
             Self::Npcap => formatter.write_str(
                 "raw Ethernet needs Npcap: install it from https://npcap.com, then start the program again",
@@ -643,9 +656,18 @@ fn payload_filter(ethertype: u16, first: u8, last: u8) -> Vec<Instruction> {
     ]
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "ethernet-channel"))]
 #[allow(unsafe_code)]
-mod platform {
+#[path = "channel.rs"]
+mod platform;
+
+#[cfg(all(target_os = "macos", not(feature = "ethernet-channel")))]
+use bpf as platform;
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(feature = "ethernet-channel", allow(dead_code))]
+#[allow(unsafe_code)]
+mod bpf {
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

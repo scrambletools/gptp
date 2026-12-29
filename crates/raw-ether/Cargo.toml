@@ -18,9 +18,16 @@ default = ["std"]
 # Interfaces and frame I/O on Linux, macOS and Windows. Without it only the
 # address types remain, for protocol crates built for microcontrollers.
 std = ["dep:libc", "dep:windows-sys"]
+# On macOS, sockets are Ethernet channels of the Network framework rather
+# than /dev/bpf*, for apps in the App Sandbox. The app needs the entitlement
+# com.apple.developer.networking.custom-protocol. No effect elsewhere.
+ethernet-channel = ["std", "dep:block2"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = [

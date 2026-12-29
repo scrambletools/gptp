@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ethernet-channel]
   pull_request:
 
 env:
@@ -35,6 +35,11 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then scope=(--workspace); else scope=(--workspace --exclude gptpd); fi
           cargo test "${scope[@]}" --locked
+      - name: Ethernet channels
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy -p raw-ether --features ethernet-channel --all-targets --locked -- -D warnings
+          cargo test -p raw-ether --features ethernet-channel --locked
 
   # The protocol crate builds without std, for apps with other
   # constraints, down to microcontrollers such as the ESP32-C6
