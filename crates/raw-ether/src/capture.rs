@@ -108,7 +108,7 @@ impl Capture {
     /// Writes the next frame to `buffer`, waiting up to `timeout` (forever
     /// when `None`) for one. `None` when the time ran out or a signal
     /// interrupted the wait. A zero timeout never waits, for taking every
-    /// frame already there.
+    /// frame already there. Fails once when the interface goes down.
     pub fn receive(
         &self,
         buffer: &mut [u8],
@@ -118,7 +118,7 @@ impl Capture {
     }
 
     /// Waits up to `timeout` (forever when `None`) for frames at any of
-    /// `captures`, giving the places of those that have some.
+    /// `captures`, giving the places of those that have some. Fails as `receive` does.
     pub fn ready(captures: &[&Capture], timeout: Option<Duration>) -> io::Result<Vec<usize>> {
         let inner: Vec<&platform::Capture> =
             captures.iter().map(|capture| &capture.inner).collect();
@@ -386,6 +386,7 @@ mod platform {
     use std::time::Duration;
 
     use super::{Captured, ETHERTYPE_VLAN, Statistics, ring};
+    use crate::fault::take_error;
 
     /// A ring block's size: room for the largest frame worth keeping.
     const BLOCK: usize = 1 << 16;
@@ -663,14 +664,14 @@ mod platform {
         }
 
         /// The next frame waiting, without waiting for one.
-        fn take(&self, buffer: &mut [u8]) -> Option<Captured> {
+        fn take(&self, buffer: &mut [u8]) -> io::Result<Option<Captured>> {
             if self.stamped {
                 return self.take_stamped(buffer);
             }
             loop {
                 if self.left.get() == 0 {
                     if self.status().load(Ordering::Acquire) & ring::USER == 0 {
-                        return None;
+                        return Ok(None);
                     }
                     // SAFETY: the block is the program's until released, so
                     // the kernel does not write it while this slice lives.
@@ -697,7 +698,7 @@ mod platform {
                         if left == 0 {
                             self.release();
                         }
-                        return Some(captured);
+                        return Ok(Some(captured));
                     }
                     // A block not as it should be: skip what is left of it.
                     None => self.release(),
@@ -707,7 +708,7 @@ mod platform {
 
         /// The next frame waiting with its control messages, without
         /// waiting for one.
-        fn take_stamped(&self, buffer: &mut [u8]) -> Option<Captured> {
+        fn take_stamped(&self, buffer: &mut [u8]) -> io::Result<Option<Captured>> {
             // SAFETY: plain data, valid when zeroed.
             let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
             let mut control = [0u64; 64];
@@ -728,7 +729,11 @@ mod platform {
             let length =
                 unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT) };
             if length < 0 {
-                return None;
+                let error = io::Error::last_os_error();
+                return match error.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
+                    _ => Err(error),
+                };
             }
             let mut hardware = None;
             let mut original = None;
@@ -774,7 +779,7 @@ mod platform {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
-            Some(super::stamped_frame(
+            Ok(Some(super::stamped_frame(
                 buffer,
                 length as usize,
                 address.sll_pkttype,
@@ -783,7 +788,7 @@ mod platform {
                 hardware,
                 now,
                 self.snap,
-            ))
+            )))
         }
 
         pub fn receive(
@@ -791,7 +796,7 @@ mod platform {
             buffer: &mut [u8],
             timeout: Option<Duration>,
         ) -> io::Result<Option<Captured>> {
-            if let Some(captured) = self.take(buffer) {
+            if let Some(captured) = self.take(buffer)? {
                 return Ok(Some(captured));
             }
             if timeout == Some(Duration::ZERO) {
@@ -801,7 +806,7 @@ mod platform {
             if ready.is_empty() {
                 return Ok(None);
             }
-            Ok(self.take(buffer))
+            self.take(buffer)
         }
 
         pub fn ready(captures: &[&Self], timeout: Option<Duration>) -> io::Result<Vec<usize>> {
@@ -838,12 +843,23 @@ mod platform {
                     _ => Err(error),
                 };
             }
-            Ok(polls
+            let readable: Vec<usize> = polls
                 .iter()
                 .enumerate()
                 .filter(|(_, poll)| poll.revents & libc::POLLIN != 0)
                 .map(|(place, _)| place)
-                .collect())
+                .collect();
+            if readable.is_empty() {
+                // An error left on a socket would wake every poll until taken.
+                for (capture, poll) in captures.iter().zip(&polls) {
+                    if poll.revents & libc::POLLERR != 0
+                        && let Some(error) = take_error(&capture.fd)?
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(readable)
         }
 
         pub fn statistics(&self) -> io::Result<Statistics> {
@@ -882,6 +898,46 @@ mod platform {
             unsafe {
                 libc::munmap(self.ring.cast(), BLOCK * self.blocks);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A stamped capture the kernel left an error on.
+        fn with_an_error() -> Capture {
+            Capture {
+                fd: crate::fault::socket_with_an_error(),
+                snap: 64,
+                ring: std::ptr::null_mut(),
+                blocks: 0,
+                block: Cell::new(0),
+                left: Cell::new(0),
+                next: Cell::new(0),
+                stamped: true,
+            }
+        }
+
+        #[test]
+        fn a_captures_error_ends_only_one_wait() {
+            let capture = with_an_error();
+            assert!(Capture::ready(&[&capture], Some(Duration::from_secs(1))).is_err());
+            let ready = Capture::ready(&[&capture], Some(Duration::ZERO)).expect("no error");
+            assert!(ready.is_empty());
+        }
+
+        #[test]
+        fn receiving_reports_a_captures_error_once() {
+            let capture = with_an_error();
+            let mut buffer = [0; 64];
+            assert!(
+                capture
+                    .receive(&mut buffer, Some(Duration::from_secs(1)))
+                    .is_err()
+            );
+            let received = capture.receive(&mut buffer, Some(Duration::ZERO));
+            assert_eq!(received.expect("no error"), None);
         }
     }
 }

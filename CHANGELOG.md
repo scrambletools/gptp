@@ -5,6 +5,9 @@
 - raw-ether 0.2.4: on macOS, `broker` takes capture devices, set up, from a
   helper outside the App Sandbox, for apps in it. `Device` and `Capture`
   open them for a socket, a stream or sending.
+- raw-ether 0.2.4: `Capture::receive` and `Capture::ready` return an error
+  once when a capture's interface goes down. They ignored it, so every wait
+  returned at once and a program waiting in a loop took a whole CPU.
 
 raw-ether 0.2.3 on crates.io, which also has gptpd 0.2.5's
 `stamped::wait_any` and `StampedSocket::transmit_time`.

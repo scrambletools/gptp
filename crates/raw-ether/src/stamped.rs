@@ -208,6 +208,7 @@ mod platform {
 
     use super::{Received, Taken, taken};
     use crate::MacAddress;
+    use crate::fault::take_error;
 
     /// From Linux's headers, which libc lacks for Linux.
     const SO_TIMESTAMPING: libc::c_int = 37;
@@ -415,7 +416,7 @@ mod platform {
             for (socket, poll) in sockets.iter().zip(&polls) {
                 if poll.revents & libc::POLLERR != 0 {
                     socket.drop_late_times()?;
-                    socket.take_error()?;
+                    take_error(&socket.fd)?;
                 }
             }
             if !readable.is_empty()
@@ -625,28 +626,6 @@ mod platform {
             Ok(())
         }
 
-        /// The error the kernel left on the socket, as when its interface
-        /// went down, which is thereby cleared.
-        fn take_error(&self) -> io::Result<Option<io::Error>> {
-            let mut value: libc::c_int = 0;
-            let mut length = size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: `value` is a c_int and `length` its size, both living
-            // through the call.
-            let got = unsafe {
-                libc::getsockopt(
-                    self.fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&raw mut value).cast(),
-                    &raw mut length,
-                )
-            };
-            if got < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok((value != 0).then(|| io::Error::from_raw_os_error(value)))
-        }
-
         pub fn send_stamped(&self, destination: MacAddress, payload: &[u8]) -> io::Result<()> {
             self.drop_late_times()?;
             let mut address = self.address(Some(destination));
@@ -705,7 +684,7 @@ mod platform {
                     }
                     return Ok(message.time);
                 }
-                if let Some(error) = self.take_error()? {
+                if let Some(error) = take_error(&self.fd)? {
                     return Err(error);
                 }
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -750,17 +729,10 @@ mod platform {
     mod tests {
         use super::*;
 
-        /// A socket the kernel left an error on. A refused datagram leaves
-        /// one as an interface going down does, and needs no privilege.
+        /// A socket the kernel left an error on.
         fn with_an_error() -> StampedSocket {
-            let closed = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
-            let address = closed.local_addr().expect("its address");
-            drop(closed);
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
-            socket.connect(address).expect("connected");
-            socket.send(&[0]).expect("sent");
             let socket = StampedSocket {
-                fd: socket.into(),
+                fd: crate::fault::socket_with_an_error(),
                 index: 0,
                 ethertype: 0,
                 stamped: AtomicU32::new(0),

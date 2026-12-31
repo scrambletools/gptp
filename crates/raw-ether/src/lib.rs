@@ -27,6 +27,9 @@ pub mod broker;
 #[path = "broker_macos.rs"]
 pub mod broker;
 
+#[cfg(all(feature = "std", target_os = "linux"))]
+mod fault;
+
 #[cfg(feature = "std")]
 pub mod clock;
 
