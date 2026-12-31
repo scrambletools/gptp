@@ -127,7 +127,7 @@ impl Blocked {
         not(any(target_os = "linux", target_os = "macos", windows)),
         allow(dead_code)
     )]
-    fn error(self) -> io::Error {
+    pub(crate) fn error(self) -> io::Error {
         let kind = match self {
             Self::Npcap => io::ErrorKind::NotFound,
             _ => io::ErrorKind::PermissionDenied,
@@ -584,24 +584,24 @@ fn take(frame: &[u8], ethertype: u16, sent: &Sent, buffer: &mut [u8]) -> Option<
 /// A classic BPF instruction (`struct bpf_insn`).
 #[cfg(any(target_os = "macos", windows))]
 #[repr(C)]
-struct Instruction {
-    code: u16,
-    jump_true: u8,
-    jump_false: u8,
-    value: u32,
+pub(crate) struct Instruction {
+    pub(crate) code: u16,
+    pub(crate) jump_true: u8,
+    pub(crate) jump_false: u8,
+    pub(crate) value: u32,
 }
 
 /// A filter program (`struct bpf_program`).
 #[cfg(any(target_os = "macos", windows))]
 #[repr(C)]
-struct Program {
-    length: u32,
-    instructions: *mut Instruction,
+pub(crate) struct Program {
+    pub(crate) length: u32,
+    pub(crate) instructions: *mut Instruction,
 }
 
 /// A filter that passes whole frames of `ethertype`, or none at all.
 #[cfg(any(target_os = "macos", windows))]
-fn filter(ethertype: Option<u16>) -> Vec<Instruction> {
+pub(crate) fn filter(ethertype: Option<u16>) -> Vec<Instruction> {
     let reject = Instruction {
         code: 0x06, // ret #0
         jump_true: 0,
@@ -638,7 +638,7 @@ fn filter(ethertype: Option<u16>) -> Vec<Instruction> {
 /// A filter that passes whole frames of `ethertype` whose payload starts
 /// with an octet from `first` to `last`.
 #[cfg(any(target_os = "macos", windows))]
-fn payload_filter(ethertype: u16, first: u8, last: u8) -> Vec<Instruction> {
+pub(crate) fn payload_filter(ethertype: u16, first: u8, last: u8) -> Vec<Instruction> {
     let step = |code: u16, jump_true: u8, jump_false: u8, value: u32| Instruction {
         code,
         jump_true,
@@ -670,21 +670,17 @@ use bpf as platform;
 mod bpf {
     use std::io;
     use std::mem::{size_of, zeroed};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use super::{Program, Received, Sent};
+    use super::{Received, Sent};
     use crate::MacAddress;
+    use crate::broker::{Capture, Kind, request};
 
-    /// `BIOCSSEESENT`: whether the device also sees frames this computer
-    /// sends, which it must for the system's own AVB entity.
-    const SEE_SENT: libc::c_ulong = 0x8004_4277;
     /// `SIOCADDMULTI` and `SIOCDELMULTI`.
     const ADD_MULTICAST: libc::c_ulong = 0x8020_6931;
     const DELETE_MULTICAST: libc::c_ulong = 0x8020_6932;
-    /// The capture buffer asked for.
-    const BUFFER: u32 = 1 << 16;
 
     /// Frames read from the device and not yet handed out.
     struct Pending {
@@ -694,7 +690,7 @@ mod bpf {
     }
 
     pub struct Socket {
-        fd: OwnedFd,
+        device: Capture,
         interface: String,
         ethertype: u16,
         mac: MacAddress,
@@ -704,60 +700,9 @@ mod bpf {
         joined: Mutex<Vec<MacAddress>>,
     }
 
-    /// An interface request naming `interface`.
-    fn request(interface: &str) -> io::Result<libc::ifreq> {
-        // SAFETY: ifreq is plain data, valid when zeroed.
-        let mut request: libc::ifreq = unsafe { zeroed() };
-        let bytes = interface.as_bytes();
-        if bytes.len() >= request.ifr_name.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("no interface named {interface}"),
-            ));
-        }
-        for (place, &byte) in request.ifr_name.iter_mut().zip(bytes) {
-            *place = byte as libc::c_char;
-        }
-        Ok(request)
-    }
-
-    fn control(fd: &OwnedFd, code: libc::c_ulong, value: &mut u32) -> io::Result<()> {
-        // SAFETY: each request used here takes a pointer to a u_int, which
-        // lives through the call.
-        if unsafe { libc::ioctl(fd.as_raw_fd(), code, std::ptr::from_mut(value)) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
     /// A capture device opens.
     pub fn check_access() -> io::Result<()> {
-        open_device().map(drop)
-    }
-
-    /// The first capture device free.
-    fn open_device() -> io::Result<OwnedFd> {
-        let mut denied = false;
-        for index in 0..256 {
-            let path = format!("/dev/bpf{index}\0");
-            // SAFETY: `path` is NUL-terminated and lives through the call.
-            let raw = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if raw >= 0 {
-                // SAFETY: `raw` is a descriptor this function just opened.
-                return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
-            }
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::EBUSY) => {}
-                Some(libc::EACCES | libc::EPERM) => denied = true,
-                Some(libc::ENOENT) => break,
-                _ => {}
-            }
-        }
-        Err(if denied {
-            super::Blocked::CaptureDevices.error()
-        } else {
-            io::Error::other("no free /dev/bpf device")
-        })
+        crate::broker::check_access()
     }
 
     impl Socket {
@@ -768,38 +713,15 @@ mod bpf {
                     format!("no interface named {interface}"),
                 )
             })?;
-            let fd = open_device()?;
-            // The buffer is sized before the device is bound.
-            let mut size = BUFFER;
-            control(&fd, libc::BIOCSBLEN, &mut size)?;
-            let mut bound = request(interface)?;
-            // SAFETY: `bound` is a valid ifreq that lives through the call.
-            if unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCSETIF, &raw mut bound) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            control(&fd, libc::BIOCIMMEDIATE, &mut 1)?;
-            // The frames written carry their own source address.
-            control(&fd, libc::BIOCSHDRCMPLT, &mut 1)?;
-            control(&fd, SEE_SENT, &mut 1)?;
-            let mut instructions = super::filter(Some(ethertype));
-            let mut program = Program {
-                length: instructions.len() as u32,
-                instructions: instructions.as_mut_ptr(),
-            };
-            // SAFETY: `program` points at `instructions`, which both live
-            // through the call.
-            if unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCSETF, &raw mut program) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut length = 0;
-            control(&fd, libc::BIOCGBLEN, &mut length)?;
+            let device = Capture::open(interface, Kind::Payloads { ethertype })?;
+            let length = device.buffer();
             Ok(Self {
-                fd,
+                device,
                 interface: interface.to_owned(),
                 ethertype,
                 mac,
                 pending: Mutex::new(Pending {
-                    data: vec![0; length.max(BUFFER) as usize],
+                    data: vec![0; length as usize],
                     start: 0,
                     end: 0,
                 }),
@@ -844,20 +766,13 @@ mod bpf {
         }
 
         pub fn keep_payloads_starting(&self, first: u8, last: u8) -> io::Result<()> {
-            let mut instructions = super::payload_filter(self.ethertype, first, last);
-            let mut program = Program {
-                length: instructions.len() as u32,
-                instructions: instructions.as_mut_ptr(),
-            };
-            // SAFETY: `program` points at `instructions`, which both live
-            // through the call.
-            if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::BIOCSETF, &raw mut program) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            self.device.keep_payloads_starting(first, last)
         }
 
         pub fn join_multicast(&self, group: MacAddress) -> io::Result<()> {
+            if self.device.from_helper() {
+                return Ok(());
+            }
             // Adding a group to the interface takes root; without it the
             // device listens to everything, which its filter still sorts.
             match self.membership(group, ADD_MULTICAST) {
@@ -877,19 +792,20 @@ mod bpf {
             if !on {
                 return Ok(());
             }
-            // SAFETY: BIOCPROMISC takes no argument.
-            if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::BIOCPROMISC as _) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            self.device.take_every_address()
         }
 
         pub fn send(&self, destination: MacAddress, payload: &[u8]) -> io::Result<()> {
             let frame = super::frame(self.mac, destination, self.ethertype, payload);
             self.sent.note(&frame);
             // SAFETY: `frame` is valid for its length through the call.
-            let written =
-                unsafe { libc::write(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+            let written = unsafe {
+                libc::write(
+                    self.device.as_fd().as_raw_fd(),
+                    frame.as_ptr().cast(),
+                    frame.len(),
+                )
+            };
             if written < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -943,7 +859,7 @@ mod bpf {
                 // the call.
                 let read = unsafe {
                     libc::read(
-                        self.fd.as_raw_fd(),
+                        self.device.as_fd().as_raw_fd(),
                         pending.data.as_mut_ptr().cast(),
                         capacity,
                     )
@@ -962,7 +878,7 @@ mod bpf {
 
         /// Waits up to `wait` (forever when `None`) for frames to read.
         fn readable(&self, wait: Option<Duration>) -> io::Result<bool> {
-            let fd = self.fd.as_raw_fd();
+            let fd = self.device.as_fd().as_raw_fd();
             // SAFETY: fd_set is plain data, valid when zeroed, and the
             // descriptor is below FD_SETSIZE for a process this small.
             let mut set: libc::fd_set = unsafe { zeroed() };
