@@ -142,6 +142,7 @@ struct Bench {
     acks: bool,
     /// Whether the card stamps the Syncs that come.
     stamps_syncs: bool,
+    follow_ups: bool,
 }
 
 impl Bench {
@@ -179,6 +180,7 @@ impl Bench {
             sequence: 0,
             acks: true,
             stamps_syncs: true,
+            follow_ups: true,
         };
         for port in 1..=3 {
             bench.relay.set_port(Duration::ZERO, port, true);
@@ -291,6 +293,9 @@ impl Bench {
             self.relay
                 .handle_unstamped_sync(self.now, neighbor.port, &frame[..length]);
             self.drain();
+        }
+        if !self.follow_ups {
+            return;
         }
         let mut tlvs = [0; 32];
         let length = Tlv::FollowUpInformation(FollowUpInformation::default())
@@ -733,6 +738,42 @@ fn a_grandmaster_that_stops_syncing_loses_the_timereceiver_port_until_its_next_a
 }
 
 #[test]
+fn a_grandmaster_that_sends_no_follow_ups_times_out() {
+    let mut bench = Bench::new(std::vec![grandmaster(), endpoint(2, 0x30)]);
+    bench.run(Duration::from_millis(6_500));
+    bench.events();
+    bench.follow_ups = false;
+    bench.run(Duration::from_millis(6_750));
+    assert!(bench.relay.grandmaster().is_some(), "375 ms not yet past");
+    bench.run(Duration::from_millis(6_875));
+    assert_eq!(bench.relay.grandmaster(), None);
+    assert!(bench.events().contains(&Event::SyncTimeout { port: 1 }));
+}
+
+#[test]
+fn a_follow_up_later_than_a_sync_interval_is_left_out() {
+    let mut bench = Bench::new(std::vec![grandmaster()]);
+    bench.run(Duration::from_secs(8));
+    let gm = grandmaster();
+    let synced = bench.relay.last_sync();
+    bench.now += Duration::from_millis(125);
+    bench.follow_ups = false;
+    bench.sequence = bench.sequence.wrapping_add(1);
+    bench.sync(&gm);
+    let follow_up = Message {
+        header: gm.header(bench.sequence, Flags::PTP_TIMESCALE, 2, -3),
+        body: Body::FollowUp {
+            precise_origin: Timestamp::from_nanos(gm.clock(local(bench.now) - gm.delay))
+                .expect("origin"),
+        },
+        tlvs: &[],
+    };
+    bench.now += Duration::from_millis(126);
+    bench.deliver(gm.port, &follow_up, local(bench.now));
+    assert_eq!(bench.relay.last_sync(), synced);
+}
+
+#[test]
 fn syncs_without_a_time_stamp_keep_the_grandmaster_and_leave_its_time_standing() {
     let mut bench = Bench::new(std::vec![grandmaster(), endpoint(2, 0x30)]);
     bench.run(Duration::from_millis(6_500));
@@ -1001,7 +1042,7 @@ fn a_takeover_carries_on_the_last_sync_where_the_line_followed_is_another_grandm
 #[test]
 fn priority1_255_stops_a_system_being_grandmaster() {
     let mut bench = Bench::grandmaster_capable(std::vec![endpoint(1, 0x10)]);
-    bench.run(Duration::from_secs(4));
+    bench.run(Duration::from_millis(4_125));
     assert!(bench.relay.is_grandmaster());
     let now = bench.now;
     bench

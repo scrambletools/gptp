@@ -316,12 +316,13 @@ impl Link {
             }
         }
         let interval = interval(self.config.log_interval);
-        // Keep the cadence, but never queue a burst after a stall.
-        let mut next = due + interval;
-        if next <= now {
-            next = now + interval;
-        }
-        self.next_request = Some(next);
+        // Keep the cadence, but never under 90% of the interval apart nor in a burst.
+        let next = due + interval;
+        self.next_request = Some(if next <= now {
+            now + interval
+        } else {
+            next.max(now + interval * 19 / 20)
+        });
         self.sequence = self.sequence.wrapping_add(1);
         self.request = Some(Request {
             sequence: self.sequence,

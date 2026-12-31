@@ -339,6 +339,10 @@ struct Upstream {
     sequence: u16,
     source: PortIdentity,
     received: Stamp,
+    /// The Follow_Up receipt timeout.
+    follow_up_expires: Duration,
+    /// The Sync receipt timeout, taken once the Follow_Up came.
+    sync_expires: Duration,
     follow_up: Option<FollowedUp>,
 }
 
@@ -815,7 +819,7 @@ impl Relay {
             }
             MessageType::Announce => self.receive_announce(now, index, &message),
             MessageType::Sync => self.receive_sync(now, index, &message, received),
-            MessageType::FollowUp => self.receive_follow_up(index, &message),
+            MessageType::FollowUp => self.receive_follow_up(now, index, &message),
             MessageType::Signaling => {
                 let capable = message.tlvs().find_map(|tlv| match tlv {
                     Tlv::GptpCapable(capable) => Some(capable),
@@ -895,12 +899,13 @@ impl Relay {
                 .distrust_response(sequence)
                 .then_some(message_type),
             MessageType::Sync => {
-                let waiting = self.upstream.is_some_and(|upstream| {
+                let upstream = self.upstream.filter(|upstream| {
                     upstream.sequence == sequence && upstream.follow_up.is_none()
-                });
-                if self.receiver != Some(number) || !waiting {
+                })?;
+                if self.receiver != Some(number) {
                     return None;
                 }
+                self.sync_expires = Some(upstream.sync_expires);
                 // Its Follow_Up then finds no Sync to follow: the line
                 // stands as the last Sync left it.
                 self.upstream = None;
@@ -1146,10 +1151,9 @@ impl Relay {
         {
             return;
         }
-        self.sync_expires = Some(
-            now + interval(message.header.log_interval)
-                * u32::from(self.config.sync_receipt_timeout),
-        );
+        let sync_expires = now
+            + interval(message.header.log_interval) * u32::from(self.config.sync_receipt_timeout);
+        self.sync_expires = Some(sync_expires);
         let information = message.follow_up_information().unwrap_or_default();
         let upstream_rate = 1.0 + f64::from(information.cumulative_scaled_rate_offset) / RATE_SCALE;
         // As for a Follow_Up on a full-duplex link: the link measured on the
@@ -1168,6 +1172,8 @@ impl Relay {
             sequence,
             source: message.header.source,
             received: measurement.arrival,
+            follow_up_expires: now,
+            sync_expires,
             follow_up: Some(followed),
         });
         self.synced = Some((measurement.arrival.local, followed));
@@ -1593,22 +1599,20 @@ impl Relay {
         if !self.is_grandmasters_sync(index, message) {
             return;
         }
-        self.unstamped_syncs = 0;
-        self.sync_expires = Some(
-            now + interval(message.header.log_interval)
-                * u32::from(self.config.sync_receipt_timeout),
-        );
+        let interval = interval(message.header.log_interval);
         let upstream = message.header.sequence_id;
         self.upstream = Some(Upstream {
             sequence: upstream,
             source: message.header.source,
             received,
+            follow_up_expires: now + interval,
+            sync_expires: now + interval * u32::from(self.config.sync_receipt_timeout),
             follow_up: None,
         });
         self.relay_sync(upstream);
     }
 
-    fn receive_follow_up(&mut self, index: usize, message: &Message) {
+    fn receive_follow_up(&mut self, now: Duration, index: usize, message: &Message) {
         let Body::FollowUp { precise_origin } = message.body else {
             return;
         };
@@ -1626,9 +1630,12 @@ impl Relay {
         if self.receiver != Some(port.number)
             || upstream.sequence != message.header.sequence_id
             || !from_grandmaster
+            || (upstream.follow_up.is_none() && now > upstream.follow_up_expires)
         {
             return;
         }
+        self.unstamped_syncs = 0;
+        self.sync_expires = Some(upstream.sync_expires);
         let Some(measured) = port.link.measurement() else {
             return;
         };

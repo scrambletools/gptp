@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- gptp: a grandmaster whose Syncs come without Follow_Ups now times out.
+  The Sync receipt timeout starts afresh once a Sync's Follow_Up came, and
+  a Follow_Up more than one Sync interval late is left out.
+- gptp: a Pdelay_Req sent late no longer brings the next one closer than
+  90% of the interval.
+- gptpd: waits 10 ms at most for a transmit time stamp, not 20 ms, so one
+  that never comes leaves time to answer a Pdelay_Req within 15 ms.
 - gptpd: a bridge running a working clock writes its time on each wired
   port's own hardware clock to `/run/gptpd/INTERFACE.d1.time`, for
   transmission gates, which run by that clock.

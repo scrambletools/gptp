@@ -291,7 +291,10 @@ fn requests_keep_their_cadence_and_skip_what_a_stall_missed() {
     assert!(link.handle_timeout(Duration::from_millis(500)).is_none());
     link.handle_timeout(Duration::from_millis(1_200))
         .expect("second");
-    assert_eq!(link.poll_timeout(), Some(Duration::from_secs(2)));
+    assert_eq!(link.poll_timeout(), Some(Duration::from_millis(2_150)));
+    link.handle_timeout(Duration::from_millis(2_190))
+        .expect("third");
+    assert_eq!(link.poll_timeout(), Some(Duration::from_millis(3_150)));
     link.handle_timeout(Duration::from_secs(10))
         .expect("after a stall");
     assert_eq!(link.poll_timeout(), Some(Duration::from_secs(11)));

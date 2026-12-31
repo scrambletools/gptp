@@ -54,9 +54,8 @@ const SETTLE: Duration = Duration::from_millis(350);
 /// How often the status file is written at most, but for changes.
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 
-/// How long a port may take to say when a frame went out: igc can take a
-/// few ms.
-const STAMP_WAIT: Duration = Duration::from_millis(20);
+/// How long a port may take to say when a frame went out, within the 15 ms a Pdelay_Resp has.
+const STAMP_WAIT: Duration = Duration::from_millis(10);
 
 /// How many frames a wired port remembers, both ways together, to show
 /// what came before a Sync timeout: two seconds' worth or more.
